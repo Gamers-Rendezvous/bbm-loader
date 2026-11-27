@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Better Bot Maker - install the LOADER on a Linux server (any VPS / cloud VM / home box).
+# Proprietary - All rights reserved (see LICENSE).
+#
+# Contains no app code. It installs:
+#   - Node.js 24 (official nodejs.org build, sha256-checked) in /opt/bbm-node (private: it
+#     does not touch any other Node on the machine);
+#   - the loader (loader.js + lib/) in /opt/bbm-loader, owned by root, read-only to the bot;
+#   - the unprivileged system user `bbm`, data in /var/lib/bbm (bot data + verified releases);
+#   - /etc/bbm/bbm.env (settings; never overwritten), the systemd service `bbm`, and the
+#     `bbm` command (e.g. `sudo bbm code`).
+# On start the loader downloads the official release, checks its sha256 + Ed25519 signature
+# and runs it. By default the web panel listens on 127.0.0.1 only (no open ports): reach it
+# with an SSH tunnel, or start with --relay to use the make-a-bot.app relay address.
+# NOTE: --relay writes BBM_RELAY=1 to /etc/bbm/bbm.env, which turns the relay on at EVERY start;
+# to turn remote access off for good, delete that line from /etc/bbm/bbm.env and restart.
+#
+# Supports: x86_64 and arm64 (aarch64), glibc distros with systemd (Ubuntu 22.04/24.04,
+# Debian 12, ...). Not Alpine/musl.
+#
+# Usage (run from the folder that holds this script and loader.js):
+#   sudo bash install.sh [--relay] [--port <1-65535>]
+# Re-run to update the loader and Node.js. Bot data and /etc/bbm/bbm.env are kept.
+set -euo pipefail
+
+NODE_MAJOR=24
+NODE_DIR=/opt/bbm-node
+LOADER_DIR=/opt/bbm-loader
+DATA_DIR=/var/lib/bbm
+ETC_DIR=/etc/bbm
+ENV_FILE=$ETC_DIR/bbm.env
+UNIT_PATH=/etc/systemd/system/bbm.service
+WRAPPER_PATH=/usr/local/bin/bbm
+APP_USER=bbm
+PORT=""
+RELAY=0
+
+die() { echo "error: $*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --port) PORT="${2:-}"; [ -n "$PORT" ] || die "--port needs a value"; shift 2 ;;
+        --port=*) PORT="${1#--port=}"; shift ;;
+        --relay) RELAY=1; shift ;;
+        -h|--help) echo "Usage: sudo bash $0 [--relay] [--port <1-65535>]"; echo "  --relay writes BBM_RELAY=1 to /etc/bbm/bbm.env (relay on at EVERY start; remove that line to turn it off for good)"; exit 0 ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+if [ -n "$PORT" ]; then
+    case "$PORT" in ''|*[!0-9]*) die "--port must be a number" ;; esac
+    { [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; } || die "--port must be 1-65535"
+fi
+
+[ "$(id -u)" -eq 0 ] || die "run this as root: sudo bash $0"
+[ "$(uname -s)" = "Linux" ] || die "Linux only"
+case "$(uname -m)" in
+    x86_64|amd64) ARCH=x64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    *) die "unsupported CPU $(uname -m) (x86_64 or arm64 only)" ;;
+esac
+LDD_OUT="$(ldd --version 2>&1 || true)" # musl's ldd exits non-zero, so test the text, not the status
+case "$LDD_OUT" in *musl*|*MUSL*) die "this system uses musl (Alpine); use a glibc distro such as Ubuntu or Debian" ;; esac
+{ command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; } || die "systemd is required (or use the Docker image)"
+
+# The loader files: next to this script (public loader repo) or in ./loader (deploy kit).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/loader.js" ]; then SRC="$SCRIPT_DIR"
+elif [ -f "$SCRIPT_DIR/loader/loader.js" ]; then SRC="$SCRIPT_DIR/loader"
+else die "loader.js not found next to this script. Download the whole loader folder (git clone), then run it from there."
+fi
+[ -f "$SRC/lib/tarball.js" ] && [ -f "$SRC/lib/privdrop.js" ] || die "loader files are incomplete in $SRC"
+
+# Refuse to replace a from-source install (deploy/install.sh), which uses the same names.
+if [ -f "$UNIT_PATH" ] && grep -q "/opt/bbm/headless/server.js" "$UNIT_PATH"; then
+    die "a from-source install of Better Bot Maker is already here ($UNIT_PATH). Stop and remove it first."
+fi
+
+# --- tools --------------------------------------------------------------------
+need=""
+for t in curl tar gzip sha256sum; do command -v "$t" >/dev/null 2>&1 || need="$need $t"; done
+if [ -n "$need" ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+        echo "Installing:$need"
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates tar gzip coreutils >/dev/null
+    else
+        die "please install:$need"
+    fi
+fi
+
+# --- Node.js (official build, checked against nodejs.org's SHASUMS256.txt) -----------
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 20 "$@"; }
+BASE="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x"
+fetch "$BASE/SHASUMS256.txt" -o "$TMP/SHASUMS256.txt" || die "could not reach nodejs.org (outbound HTTPS is needed)"
+LINE="$(grep -E "  node-v${NODE_MAJOR}\.[0-9]+\.[0-9]+-linux-${ARCH}\.tar\.gz\$" "$TMP/SHASUMS256.txt" | head -n 1 || true)"
+[ -n "$LINE" ] || die "no Node.js $NODE_MAJOR build for linux-$ARCH listed on nodejs.org"
+NODE_SHA="${LINE%% *}"
+NODE_FILE="${LINE##* }"
+NODE_VER="${NODE_FILE#node-}"; NODE_VER="${NODE_VER%-linux-*}"
+if [ -x "$NODE_DIR/bin/node" ] && [ "$("$NODE_DIR/bin/node" -v 2>/dev/null || true)" = "$NODE_VER" ]; then
+    echo "Node.js $NODE_VER already installed in $NODE_DIR"
+else
+    echo "Downloading Node.js $NODE_VER (linux-$ARCH) ..."
+    fetch "$BASE/$NODE_FILE" -o "$TMP/$NODE_FILE" || die "Node.js download failed"
+    echo "$NODE_SHA  $TMP/$NODE_FILE" | sha256sum -c --status - || die "Node.js download failed its sha256 check"
+    rm -rf "$NODE_DIR.new"
+    mkdir -p "$NODE_DIR.new"
+    tar -xzf "$TMP/$NODE_FILE" -C "$NODE_DIR.new" --strip-components=1 --no-same-owner
+    "$NODE_DIR.new/bin/node" -v >/dev/null || die "the downloaded Node.js does not run on this machine"
+    rm -rf "$NODE_DIR.old"
+    if [ -d "$NODE_DIR" ]; then mv "$NODE_DIR" "$NODE_DIR.old"; fi
+    mv "$NODE_DIR.new" "$NODE_DIR"
+    rm -rf "$NODE_DIR.old"
+    chown -R root:root "$NODE_DIR"
+    chmod -R a+rX,go-w "$NODE_DIR"
+fi
+NODE_BIN="$NODE_DIR/bin/node"
+
+# --- loader files ------------------------------------------------------------------
+echo "Installing the loader to $LOADER_DIR ..."
+rm -rf "$LOADER_DIR.new"
+mkdir -p "$LOADER_DIR.new/lib"
+cp "$SRC/loader.js" "$SRC/healthcheck.js" "$SRC/package.json" "$SRC/LICENSE" "$LOADER_DIR.new/"
+cp "$SRC/lib/tarball.js" "$SRC/lib/privdrop.js" "$LOADER_DIR.new/lib/"
+chown -R root:root "$LOADER_DIR.new"
+chmod -R a+rX,go-w "$LOADER_DIR.new"
+"$NODE_BIN" "$LOADER_DIR.new/loader.js" self-test || die "loader self-test failed"
+rm -rf "$LOADER_DIR.old"
+if [ -d "$LOADER_DIR" ]; then mv "$LOADER_DIR" "$LOADER_DIR.old"; fi
+mv "$LOADER_DIR.new" "$LOADER_DIR"
+rm -rf "$LOADER_DIR.old"
+
+# --- user + data ---------------------------------------------------------------------
+getent group "$APP_USER" >/dev/null 2>&1 || groupadd --system "$APP_USER"
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    useradd --system --gid "$APP_USER" --home-dir "$DATA_DIR" --no-create-home --shell /usr/sbin/nologin \
+        --comment "Better Bot Maker" "$APP_USER"
+fi
+mkdir -p "$DATA_DIR"
+chown "$APP_USER:$APP_USER" "$DATA_DIR"
+chmod 0700 "$DATA_DIR"
+
+# --- settings (never overwritten) ------------------------------------------------------
+mkdir -p "$ETC_DIR"
+if [ ! -f "$ENV_FILE" ]; then
+    if [ -f "$SCRIPT_DIR/bbm.env.example" ]; then
+        install -o root -g "$APP_USER" -m 0640 "$SCRIPT_DIR/bbm.env.example" "$ENV_FILE"
+    else
+        install -o root -g "$APP_USER" -m 0640 /dev/null "$ENV_FILE"
+        echo "# Better Bot Maker settings. After editing: sudo systemctl restart bbm" > "$ENV_FILE"
+    fi
+    echo "Created $ENV_FILE"
+fi
+setvar() { # setvar NAME VALUE: drop old (active or commented) lines, append one
+    sed -i -E "/^[[:space:]]*#?[[:space:]]*$1=/d" "$ENV_FILE"
+    printf '%s=%s\n' "$1" "$2" >> "$ENV_FILE"
+}
+[ -z "$PORT" ] || setvar BBM_PORT "$PORT"
+[ "$RELAY" -ne 1 ] || setvar BBM_RELAY 1
+
+# --- service -------------------------------------------------------------------------
+cat > "$UNIT_PATH" <<EOF
+# Better Bot Maker (loader). Written by install.sh - re-running it rewrites this file.
+[Unit]
+Description=Better Bot Maker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$APP_USER
+Group=$APP_USER
+WorkingDirectory=$DATA_DIR
+Environment=NODE_ENV=production
+EnvironmentFile=-$ENV_FILE
+Environment=BBM_DATA_DIR=$DATA_DIR
+ExecStart=$NODE_BIN $LOADER_DIR/loader.js
+Restart=always
+RestartSec=5
+StateDirectory=bbm
+StateDirectoryMode=0700
+TimeoutStopSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=$DATA_DIR
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "$UNIT_PATH"
+
+cat > "$WRAPPER_PATH" <<EOF
+#!/usr/bin/env bash
+# Better Bot Maker command line (e.g. 'sudo bbm code'). Written by install.sh.
+if [ -r "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
+exec sudo -u $APP_USER env BBM_DATA_DIR=$DATA_DIR BBM_PORT="\${BBM_PORT:-8787}" $NODE_BIN $LOADER_DIR/loader.js cli "\$@"
+EOF
+chmod 0755 "$WRAPPER_PATH"
+
+systemctl daemon-reload
+systemctl enable bbm >/dev/null 2>&1
+systemctl restart bbm
+
+echo
+echo "Better Bot Maker is starting. The first start downloads the app (about 50 MB)."
+echo "  Watch it:        sudo journalctl -u bbm -f      (Ctrl+C to stop watching)"
+echo "  Access code:     sudo bbm code                  (after the log says 'starting Better Bot Maker')"
+if [ "$RELAY" -eq 1 ]; then
+    echo "  Panel address:   shown in the log as 'remote access (relay): https://....make-a-bot.app/'"
+else
+    echo "  Panel:           http://127.0.0.1:${PORT:-8787} on this server - use an SSH tunnel, or re-run with --relay"
+fi
+echo "  Settings:        $ENV_FILE  (then: sudo systemctl restart bbm)"
+echo "  Bot data:        $DATA_DIR"

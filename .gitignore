@@ -1,0 +1,11 @@
+# Bot data and downloaded releases must never be committed (they hold your bot token).
+data/
+.local/
+.bbm-loader/
+node_modules/
+package-lock.json
+.env
+*.env
+!bbm.env.example
+*.log
+*.tgz

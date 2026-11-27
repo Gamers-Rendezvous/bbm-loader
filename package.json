@@ -1,0 +1,12 @@
+{
+  "name": "@make-a-bot/headless-loader",
+  "version": "1.0.0",
+  "description": "Thin loader for the Better Bot Maker headless server: downloads, signature-verifies and runs the official release. Contains no app code.",
+  "license": "SEE LICENSE IN LICENSE",
+  "private": true,
+  "main": "loader.js",
+  "bin": { "bbm-loader": "loader.js" },
+  "scripts": { "start": "node loader.js" },
+  "engines": { "node": ">=20" },
+  "files": ["loader.js", "lib/", "healthcheck.js", "bbm", "LICENSE", "README.md"]
+}

@@ -1,0 +1,2 @@
+# Keep LF endings for every file: a CRLF install.sh does not run on Linux.
+* text=auto eol=lf

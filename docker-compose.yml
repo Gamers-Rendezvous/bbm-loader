@@ -1,0 +1,20 @@
+# Better Bot Maker (loader image: node 24 + the loader, no app code). Proprietary - see LICENSE.
+#   docker compose up -d
+#   docker compose logs -f            # first start downloads + checks the app, then shows the access code
+#   docker compose exec bbm bbm code  # show the access code again
+services:
+  bbm:
+    image: ghcr.io/gamers-rendezvous/bbm-loader:1
+    container_name: bbm
+    restart: unless-stopped
+    ports:
+      # Remove "127.0.0.1:" to reach the panel from other devices on your network.
+      - "127.0.0.1:8787:8787"
+    environment:
+      # BBM_RELAY: "1"   # private https://<id>.make-a-bot.app/ panel address, no open port needed
+      TZ: UTC
+    volumes:
+      - bbm-data:/data   # bot data + downloaded releases: keep this volume
+
+volumes:
+  bbm-data:
