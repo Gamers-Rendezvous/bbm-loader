@@ -28,8 +28,12 @@ In the Oracle menu: **Compute -> Instances -> Create instance**. Under **Image a
 Why only 2 GB on Arm when more is free? Oracle reclaims **idle** free servers (see "Keep it from being reclaimed").
 On Arm, a server counts as idle when memory use stays under 20 %. With 2 GB, the bot plus Ubuntu use about 35 %.
 
-**"Out of capacity" error?** It is common on Arm. Try another **Availability Domain** (AD-1/2/3) on the same page,
-try again later (early morning often works), or use the E2.1.Micro shape instead.
+**"Out of capacity" error?** It is common on Arm.
+- Try **both** shapes: Arm A1 and E2.1.Micro. One may have room when the other does not.
+- Try another **Availability Domain** (AD-1/2/3) on the same page. Some regions (for example Australia) have only one, so you cannot switch there.
+- Try again later and at different times (early morning often works). Retry a few times over a day or two.
+- Upgrade the account to **Pay As You Go**: free shapes stay free, and capacity is often easier to get. Set a **budget alert**
+  (Billing -> Budgets) so you hear about any charge.
 
 ## 3. Image, network, key
 1. **Image**: tap **Change image** -> **Ubuntu** -> **Canonical Ubuntu 24.04** (22.04 also works). Oracle picks the Arm
@@ -39,8 +43,13 @@ try again later (early morning often works), or use the E2.1.Micro shape instead
 3. **Add SSH keys**: choose **Generate a key pair for me** and tap **Save private key**. Keep that file safe: it is the
    only way into the server.
    - **Phone (Termius)**: open Termius -> **Keychain** -> **Import key** -> pick the saved `.key` file.
+     If Import fails, use **Keychain -> New Key** instead and paste the key text (open the `.key` file as text and copy all of it).
    - **Computer**: keep the file somewhere private (on Mac/Linux run `chmod 600 <file>` on it).
 4. Tap **Create**. Wait until the status is **Running**, then copy the **Public IP address** from the instance page.
+
+**No public IP address?** Open the instance -> **Attached VNICs** -> the VNIC -> **IPv4 addresses** -> the three dots -> **Edit** ->
+choose **Ephemeral public IP** -> **Update**. Or create the instance again with the **public subnet** and
+**Assign a public IPv4 address** turned on.
 
 ## 4. Log in
 - **Termius**: **Hosts -> New host**. Address = the public IP, username = `ubuntu`, key = the one you imported. Connect.
@@ -53,23 +62,13 @@ Paste this and press Enter:
 sudo apt-get update && sudo apt-get install -y git && git clone https://github.com/gamers-rendezvous/bbm-loader && sudo bash bbm-loader/install.sh --relay
 ```
 
-It installs Node.js and the Better Bot Maker loader, then starts the bot service. The first start downloads the app
-(about 50 MB). Then watch the log:
+(If the publisher gave you a **claim code**, add it at the end: `... install.sh --relay --claim <your-code>`.)
 
-```sh
-sudo journalctl -u bbm -f
-```
+That is all. It installs everything, starts the bot, waits for the first download (about 50 MB, a few minutes) and then
+prints a box with **your link** and **your access code**. Open the link (a phone is fine), type the access code, then enter
+your bot's **Client ID** and **token**. Done: the bot is online. You do not need to read logs or edit any file.
 
-Wait for two lines: `remote access (relay): https://....make-a-bot.app/` (your private panel address) and
-`starting Better Bot Maker`. Press **Ctrl+C** to stop watching (in Termius: the **Ctrl** key in the bar above the keyboard).
-(Missed the address? `sudo bbm relay status` shows it again.) Show your access code:
-
-```sh
-sudo bbm code
-```
-
-Open the `https://....make-a-bot.app/` address in your phone's browser, type the access code, then enter your bot's
-**Client ID** and **token**. Done: the bot is online.
+Lost the box? `sudo bbm code` shows the code and `sudo bbm relay status` shows the link.
 
 ## 6. Only for the E2.1.Micro (1 GB) shape: add swap
 Gives the bot room during updates so it does not run out of memory:
@@ -98,7 +97,8 @@ A Discord bot uses little CPU and network, so:
 | What | Command |
 |---|---|
 | Is it running? | `systemctl status bbm` |
-| Live log | `sudo journalctl -u bbm -f` |
+| Check the log once | `sudo journalctl -u bbm -n 30 --no-pager` |
+| Live log (optional) | `sudo journalctl -u bbm -f` - to stop a scrolling log just close the session; the bot keeps running |
 | Access code (new one) | `sudo bbm code --regenerate` |
 | Restart | `sudo systemctl restart bbm` |
 | Update the loader | `cd bbm-loader && git pull && sudo bash install.sh` (the app itself updates from the panel) |

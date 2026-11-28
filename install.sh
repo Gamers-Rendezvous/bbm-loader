@@ -19,7 +19,7 @@
 # Debian 12, ...). Not Alpine/musl.
 #
 # Usage (run from the folder that holds this script and loader.js):
-#   sudo bash install.sh [--relay] [--port <1-65535>]
+#   sudo bash install.sh [--relay] [--claim <code>] [--port <1-65535>]
 # Re-run to update the loader and Node.js. Bot data and /etc/bbm/bbm.env are kept.
 set -euo pipefail
 
@@ -34,6 +34,7 @@ WRAPPER_PATH=/usr/local/bin/bbm
 APP_USER=bbm
 PORT=""
 RELAY=0
+CLAIM=""
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -42,13 +43,20 @@ while [ $# -gt 0 ]; do
         --port) PORT="${2:-}"; [ -n "$PORT" ] || die "--port needs a value"; shift 2 ;;
         --port=*) PORT="${1#--port=}"; shift ;;
         --relay) RELAY=1; shift ;;
-        -h|--help) echo "Usage: sudo bash $0 [--relay] [--port <1-65535>]"; echo "  --relay writes BBM_RELAY=1 to /etc/bbm/bbm.env (relay on at EVERY start; remove that line to turn it off for good)"; exit 0 ;;
+        --claim) CLAIM="${2:-}"; [ -n "$CLAIM" ] || die "--claim needs the claim code"; shift 2 ;;
+        --claim=*) CLAIM="${1#--claim=}"; shift ;;
+        -h|--help) echo "Usage: sudo bash $0 [--relay] [--claim <code>] [--port <1-65535>]"; echo "  --claim <code> saves your claim code as BBM_CLAIM_CODE in /etc/bbm/bbm.env (only if the publisher gave you one)"; echo "  --relay writes BBM_RELAY=1 to /etc/bbm/bbm.env (relay on at EVERY start; remove that line to turn it off for good)"; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
 if [ -n "$PORT" ]; then
     case "$PORT" in ''|*[!0-9]*) die "--port must be a number" ;; esac
     { [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; } || die "--port must be 1-65535"
+fi
+
+if [ -n "$CLAIM" ]; then
+    case "$CLAIM" in *[!A-Za-z0-9._-]*|-*) die "the claim code looks wrong: use only the code itself (letters, numbers, dashes), with no spaces or quotes" ;; esac
+    [ "${#CLAIM}" -ge 6 ] && [ "${#CLAIM}" -le 128 ] || die "the claim code looks wrong (too short or too long)"
 fi
 
 [ "$(id -u)" -eq 0 ] || die "run this as root: sudo bash $0"
@@ -143,7 +151,9 @@ chmod 0700 "$DATA_DIR"
 
 # --- settings (never overwritten) ------------------------------------------------------
 mkdir -p "$ETC_DIR"
+FRESH=0
 if [ ! -f "$ENV_FILE" ]; then
+    FRESH=1
     if [ -f "$SCRIPT_DIR/bbm.env.example" ]; then
         install -o root -g "$APP_USER" -m 0640 "$SCRIPT_DIR/bbm.env.example" "$ENV_FILE"
     else
@@ -158,6 +168,14 @@ setvar() { # setvar NAME VALUE: drop old (active or commented) lines, append one
 }
 [ -z "$PORT" ] || setvar BBM_PORT "$PORT"
 [ "$RELAY" -ne 1 ] || setvar BBM_RELAY 1
+if [ -n "$CLAIM" ]; then
+    setvar BBM_CLAIM_CODE "$CLAIM"  # never echoed
+    # A pasted bare code on its own line would break the file: drop it (grep exits 1 when nothing is left).
+    CLAIM_TMP="$(mktemp)"
+    grep -vxF -- "$CLAIM" "$ENV_FILE" > "$CLAIM_TMP" || true
+    cat "$CLAIM_TMP" > "$ENV_FILE"   # cat keeps the file's owner and permissions
+    rm -f "$CLAIM_TMP"
+fi
 
 # --- service -------------------------------------------------------------------------
 cat > "$UNIT_PATH" <<EOF
@@ -189,7 +207,7 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=yes
 LockPersonality=yes
 ReadWritePaths=$DATA_DIR
@@ -203,23 +221,97 @@ chmod 0644 "$UNIT_PATH"
 cat > "$WRAPPER_PATH" <<EOF
 #!/usr/bin/env bash
 # Better Bot Maker command line (e.g. 'sudo bbm code'). Written by install.sh.
-if [ -r "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
+if [ -r "$ENV_FILE" ]; then
+    BAD_LINE="\$(grep -nEv '^[[:space:]]*(#.*)?\$|^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | head -n 1 | cut -d: -f1)"
+    if [ -n "\$BAD_LINE" ]; then
+        echo "warning: line \$BAD_LINE of $ENV_FILE is not NAME=value (a pasted code needs BBM_CLAIM_CODE= in front); ignoring that file for this command." >&2
+    else
+        set -a; . "$ENV_FILE"; set +a
+    fi
+fi
 exec sudo -u $APP_USER env BBM_DATA_DIR=$DATA_DIR BBM_PORT="\${BBM_PORT:-8787}" $NODE_BIN $LOADER_DIR/loader.js cli "\$@"
 EOF
 chmod 0755 "$WRAPPER_PATH"
 
 systemctl daemon-reload
 systemctl enable bbm >/dev/null 2>&1
+SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
 systemctl restart bbm
 
+# --- wait for the bot to come up, then print everything the owner needs -----------------
+# The first start downloads the app (about 50 MB), so this can take a few minutes.
+blog() { journalctl -u bbm --since "$SINCE" --no-pager -o cat 2>/dev/null || true; }
 echo
-echo "Better Bot Maker is starting. The first start downloads the app (about 50 MB)."
-echo "  Watch it:        sudo journalctl -u bbm -f      (Ctrl+C to stop watching)"
-echo "  Access code:     sudo bbm code                  (after the log says 'starting Better Bot Maker')"
-if [ "$RELAY" -eq 1 ]; then
-    echo "  Panel address:   shown in the log as 'remote access (relay): https://....make-a-bot.app/'"
-else
-    echo "  Panel:           http://127.0.0.1:${PORT:-8787} on this server - use an SSH tunnel, or re-run with --relay"
+echo "Starting Better Bot Maker. The first start downloads the app (about 50 MB) - please wait, do not close this window ..."
+RELAY_URL=""
+STARTED=0
+NEED_CLAIM=0
+STOPPED=0
+i=0
+while [ "$i" -lt 100 ]; do
+    LOG="$(blog)"
+    RELAY_URL="$(printf '%s\n' "$LOG" | sed -n 's/.*remote access (relay): \(https:\/\/[A-Za-z0-9.-]*\).*/\1/p' | tail -n 1)"
+    case "$LOG" in *"starting Better Bot Maker"*) STARTED=1 ;; esac
+    case "$LOG" in *"requires a claim code"*) NEED_CLAIM=1; break ;; esac
+    if [ "$RELAY" -eq 1 ]; then [ -z "$RELAY_URL" ] || break; else [ "$STARTED" -ne 1 ] || { sleep 3; break; }; fi
+    if ! systemctl is-active --quiet bbm && [ "$i" -ge 3 ]; then STOPPED=1; break; fi
+    i=$((i + 1)); sleep 3
+done
+# Relay mode: the bot is up but the web link can take a little longer - wait up to ~60 s more for it.
+if [ "$RELAY" -eq 1 ] && [ "$STARTED" -eq 1 ] && [ -z "$RELAY_URL" ] && [ "$STOPPED" -ne 1 ] && [ "$NEED_CLAIM" -ne 1 ]; then
+    j=0
+    while [ "$j" -lt 20 ]; do
+        RELAY_URL="$(blog | sed -n 's/.*remote access (relay): \(https:\/\/[A-Za-z0-9.-]*\).*/\1/p' | tail -n 1)"
+        [ -z "$RELAY_URL" ] || break
+        systemctl is-active --quiet bbm || { STOPPED=1; break; }
+        j=$((j + 1)); sleep 3
+    done
 fi
-echo "  Settings:        $ENV_FILE  (then: sudo systemctl restart bbm)"
-echo "  Bot data:        $DATA_DIR"
+
+ACCESS_CODE=""
+if [ "$STARTED" -eq 1 ] || [ -n "$RELAY_URL" ]; then
+    # (Owner login over the relay is switched on by the bot itself on its first relay start.)
+    ACCESS_CODE="$("$WRAPPER_PATH" code 2>/dev/null | sed -n 's/^Access code: *//p' | head -n 1 || true)"
+fi
+
+echo
+if [ -n "$ACCESS_CODE" ] && { [ "$RELAY" -ne 1 ] || [ -n "$RELAY_URL" ]; }; then
+    echo "=============================================================="
+    echo "  Better Bot Maker is running."
+    echo
+    if [ "$RELAY" -eq 1 ]; then
+        echo "  1. Open this link (works on your phone too):"
+        echo "       $RELAY_URL/"
+        echo "  2. Type this access code:   $ACCESS_CODE"
+        echo "  3. Enter your bot's Client ID and token. Done."
+        if [ "$FRESH" -ne 1 ]; then
+            echo
+            echo "  (If the page says the access code can't be used over the relay, run once: sudo bbm relay owner-login on)"
+        fi
+    else
+        echo "  Panel (on this server): http://127.0.0.1:${PORT:-8787}"
+        echo "  Access code:            $ACCESS_CODE"
+        echo "  Reach it from your computer with an SSH tunnel, or re-run this install with --relay for a private web link."
+    fi
+    echo "=============================================================="
+else
+    if [ "$NEED_CLAIM" -eq 1 ]; then
+        echo "This backend needs a claim code from the publisher. Run the install again with:  sudo bash bbm-loader/install.sh --relay --claim <your-code>"
+    elif [ "$RELAY" -eq 1 ] && [ -n "$ACCESS_CODE" ] && [ -z "$RELAY_URL" ] && [ "$STOPPED" -ne 1 ]; then
+        echo "=============================================================="
+        echo "  Better Bot Maker is running, but the web link isn't ready yet:  sudo bbm relay status"
+        echo "  Access code:   $ACCESS_CODE"
+        echo "=============================================================="
+    else
+        if [ "$STOPPED" -eq 1 ]; then
+            echo "It stopped - here is why:"
+            journalctl -u bbm -n 15 --no-pager -o cat 2>/dev/null || true
+        fi
+        echo "The bot has not finished starting yet. Give it a minute, then run:  sudo bbm code"
+        echo "To check what it is doing once:  sudo journalctl -u bbm -n 30 --no-pager"
+        [ "$RELAY" -ne 1 ] || echo "Your web link will be shown by:  sudo bbm relay status"
+    fi
+fi
+echo
+echo "  Settings:  $ENV_FILE  (then: sudo systemctl restart bbm)"
+echo "  Bot data:  $DATA_DIR"

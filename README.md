@@ -60,14 +60,19 @@ Needs Ubuntu 22.04 / 24.04 or Debian 12 (or similar, with systemd), x64 or arm64
 sudo apt-get install -y git && git clone https://github.com/gamers-rendezvous/bbm-loader && sudo bash bbm-loader/install.sh --relay
 ```
 
+That one command is all: it waits for the first start (about 50 MB, a few minutes) and then prints your **link** and
+**access code** in a box. Open the link (a phone works), type the code, then enter your bot's Client ID and token.
+If the publisher gave you a claim code, add `--claim <code>` after `--relay`.
+
 It installs its own Node.js 24 (official build, checksum-checked) in `/opt/bbm-node`, the loader in `/opt/bbm-loader`,
 a `bbm` system user and the `bbm` service. With `--relay` your panel gets a private `https://<id>.make-a-bot.app/`
 address, so you do not need to open any port. Leave out `--relay` to keep the panel on `127.0.0.1:8787` only and use an
 SSH tunnel (`ssh -L 8787:127.0.0.1:8787 <user>@<server>`, then open `http://127.0.0.1:8787`).
 
-- Watch it start: `sudo journalctl -u bbm -f`
-- Access code: `sudo bbm code` (new code: `sudo bbm code --regenerate`)
+- Check the log once: `sudo journalctl -u bbm -n 30 --no-pager` (live: `-f`; close the session to stop it, the bot keeps running)
+- Lost the box? Link: `sudo bbm relay status`. Access code: `sudo bbm code` (new code: `sudo bbm code --regenerate`)
 - Settings: `/etc/bbm/bbm.env`, then `sudo systemctl restart bbm`
+- On a fresh `--relay` install the installer also turns on "owner login over the relay" (the relay otherwise refuses the owner code). Turn it off with `sudo bbm relay owner-login off` (you can then only sign in with one-time pairing links).
 - Turn remote access (relay) off for good: `--relay` writes `BBM_RELAY=1` into `/etc/bbm/bbm.env` and it is applied on EVERY start, so delete that line and run `sudo systemctl restart bbm`
 - Data: `/var/lib/bbm` (back this folder up)
 - Update the loader: `cd bbm-loader && git pull && sudo bash install.sh` (the app itself updates from the panel)
