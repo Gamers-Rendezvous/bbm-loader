@@ -1,0 +1,8 @@
+*
+!loader.js
+!lib/
+!healthcheck.js
+!bbm
+!package.json
+!LICENSE
+!README.md

@@ -1,0 +1,114 @@
+name: Build and publish loader image
+
+# Publishes the thin loader image to GHCR as ghcr.io/gamers-rendezvous/bbm-loader, for amd64 + arm64.
+# Built from THIS public repository (the loader only - no Better Bot Maker app code exists here). At
+# runtime the loader downloads the signed headless release from the backend and verifies it against
+# its pinned key.
+#
+# Triggers:
+#   - a tag push `loader-v<version>` (must equal package.json "version"): pushes <version>, <major>, latest;
+#   - manual (Actions tab) from main: pushes only the exact <version> tag (never `latest`).
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'loader-v*'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: loader-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/gamers-rendezvous/bbm-loader
+
+jobs:
+  loader-image:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Work out version + tags
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "branch" && "${GITHUB_REF_NAME}" != "main" ]]; then
+            echo "::error::run this workflow from main or a loader-v* tag, not branch '${GITHUB_REF_NAME}'"; exit 1
+          fi
+          version="$(node -p "require('./package.json').version")"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::loader version '$version' is not x.y.z"; exit 1; fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "loader-v${version}" ]]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json version loader-v${version}"; exit 1
+          fi
+          tags="${IMAGE}:${version}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then tags="${tags},${IMAGE}:${version%%.*},${IMAGE}:latest"; fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+          echo "Will push: ${tags}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build amd64 image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: bbm-loader-smoke:ci
+
+      # Before anything is pushed: the image holds only the loader, the pinned key loads, a ROOT start
+      # on a root-owned volume ends up as uid 10001 owning the volume, and root without a run uid is refused.
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          img=bbm-loader-smoke:ci
+          docker run --rm "$img" node /opt/bbm-loader/loader.js self-test
+          listing="$(docker run --rm "$img" sh -c 'ls -A /opt/bbm-loader /opt/bbm-loader/lib; test ! -e /app && echo NO_APP_DIR')"
+          echo "$listing"
+          grep -q NO_APP_DIR <<<"$listing"
+          if grep -Eq '^(bot|plugins|renderer|electron|headless|node_modules)$' <<<"$listing"; then echo "::error::app code in the image"; exit 1; fi
+          vol="$RUNNER_TEMP/rootvol"
+          mkdir -p "$vol" && sudo chown 0:0 "$vol" && sudo chmod 755 "$vol"
+          set +e
+          out="$(timeout 120 docker run --rm --user 0:0 -e BBM_LOADER_OFFLINE=1 -v "$vol:/data" "$img" 2>&1)"
+          set -e
+          echo "$out"
+          grep -q 'now running as 10001:10001' <<<"$out" || { echo "::error::loader did not drop root"; exit 1; }
+          [[ "$(sudo stat -c %u "$vol")" == "10001" ]] || { echo "::error::volume not handed to 10001"; exit 1; }
+          set +e
+          out="$(docker run --rm --user 0:0 -e BBM_RUN_UID= "$img" 2>&1)"; rc=$?
+          set -e
+          echo "$out"
+          if [[ $rc -eq 0 ]] || ! grep -q 'refusing to run as root' <<<"$out"; then echo "::error::root start without BBM_RUN_UID was not refused"; exit 1; fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push loader (amd64 + arm64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}

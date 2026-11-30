@@ -1,0 +1,3 @@
+#!/bin/sh
+# Better Bot Maker loader: run the app's command line (e.g. `bbm code --regenerate`) on the installed, verified version.
+exec node /opt/bbm-loader/loader.js cli "$@"
