@@ -80,7 +80,7 @@ SSH tunnel (`ssh -L 8787:127.0.0.1:8787 <user>@<server>`, then open `http://127.
   (bot data stays in `/var/lib/bbm` and settings in `/etc/bbm` until you delete them)
 
 ## Option 3 - Docker / Docker Compose
-Image: `ghcr.io/gamers-rendezvous/bbm-loader:1` (node 24 + this loader, nothing else). Use the
+Image: `ghcr.io/gamers-rendezvous/bbm:1` (node 24 + this loader, nothing else). Use the
 [`docker-compose.yml`](docker-compose.yml) here:
 
 ```sh
@@ -93,7 +93,7 @@ Data lives in the `bbm-data` volume (mounted at `/data`). Works the same in Port
 Synology Container Manager and similar tools: paste the compose file.
 
 ## Option 4 - App platforms (Railway, Render, Fly.io, Northflank, Koyeb ...)
-Deploy the **image** `ghcr.io/gamers-rendezvous/bbm-loader:1`. Rules for every platform:
+Deploy the **image** `ghcr.io/gamers-rendezvous/bbm:1`. Rules for every platform:
 - A **persistent volume mounted at `/data` is required.** Without one, your bot is reset on every deploy.
 - Run **one** copy only (one replica). Two copies on one bot token fight each other.
 - It must stay **always on**. Plans that sleep or scale to zero (Render free, Koyeb scale-to-zero) disconnect your bot.
@@ -106,7 +106,7 @@ Deploy the **image** `ghcr.io/gamers-rendezvous/bbm-loader:1`. Rules for every p
 |---|---|
 | Railway | Template / Docker image service, volume at `/data`, variable `RAILWAY_RUN_UID=0` (the loader then drops to uid 10001). Needs the Hobby plan for 24/7. |
 | Render | Docker image web service + a **disk** at `/data` (paid instance types only; the free type sleeps and has no disk). |
-| Fly.io | `fly launch --image ghcr.io/gamers-rendezvous/bbm-loader:1`, add a volume mounted at `/data`, keep 1 machine always running. Not tested yet. |
+| Fly.io | `fly launch --image ghcr.io/gamers-rendezvous/bbm:1`, add a volume mounted at `/data`, keep 1 machine always running. Not tested yet. |
 | Northflank | Deployment from the image, add a volume at `/data`, 1 instance. Not tested yet. |
 
 Running the loader from this repository on a platform's own Node.js runtime (no Docker) also works, as long as the

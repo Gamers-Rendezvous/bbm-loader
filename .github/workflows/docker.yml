@@ -1,6 +1,6 @@
 name: Build and publish loader image
 
-# Publishes the thin loader image to GHCR as ghcr.io/gamers-rendezvous/bbm-loader, for amd64 + arm64.
+# Publishes the thin loader image to GHCR as ghcr.io/gamers-rendezvous/bbm, for amd64 + arm64.
 # Built from THIS public repository (the loader only - no Better Bot Maker app code exists here). At
 # runtime the loader downloads the signed headless release from the backend and verifies it against
 # its pinned key.
@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE: ghcr.io/gamers-rendezvous/bbm-loader
+  IMAGE: ghcr.io/gamers-rendezvous/bbm
 
 jobs:
   loader-image:

@@ -4,7 +4,7 @@
 #   docker compose exec bbm bbm code  # show the access code again
 services:
   bbm:
-    image: ghcr.io/gamers-rendezvous/bbm-loader:1
+    image: ghcr.io/gamers-rendezvous/bbm:1
     container_name: bbm
     restart: unless-stopped
     ports:
